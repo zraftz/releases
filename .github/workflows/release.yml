@@ -45,9 +45,9 @@ jobs:
   invariants:
     name: Verify invariants on the exact release pins
     needs: invariant_inputs
-    uses: zraftz/rafter-qualification/.github/workflows/verify-release-pins.yml@f457d4f19e80864dc86cd4f79367d56d468dff70
+    uses: zraftz/rafter-qualification/.github/workflows/verify-release-pins.yml@6686e2efdd22ac2ba9466610b9d9aa31c22aaa99
     with:
-      qualification_sha: 'f457d4f19e80864dc86cd4f79367d56d468dff70'
+      qualification_sha: '6686e2efdd22ac2ba9466610b9d9aa31c22aaa99'
       release_repo: ${{ github.repository }}
       release_sha: ${{ github.sha }}
       release_tag: ${{ inputs.candidate_tag }}
@@ -73,7 +73,7 @@ jobs:
       PAIR_SHA256: ${{ needs.qualification.outputs.pair_sha256 }}
       VERIFIED_RELEASE_SHA: ${{ needs.invariants.outputs.release_sha }}
       VERIFIED_QUALIFICATION_SHA: ${{ needs.invariants.outputs.qualification_sha }}
-      EXPECTED_QUALIFICATION_SHA: 'f457d4f19e80864dc86cd4f79367d56d468dff70'
+      EXPECTED_QUALIFICATION_SHA: '6686e2efdd22ac2ba9466610b9d9aa31c22aaa99'
       VERIFIED_MANIFEST_SHA256: ${{ needs.invariants.outputs.release_manifest_sha256 }}
       VERIFIED_LOCK_SHA256: ${{ needs.invariants.outputs.composed_lock_sha256 }}
       EXPECTED_MANIFEST_SHA256: ${{ needs.invariant_inputs.outputs.release_manifest_sha256 }}
