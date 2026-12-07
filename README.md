@@ -33,8 +33,9 @@ provides the retained baseline assets for both initial manifests.
 
 Merge the candidate manifest to the default branch and dispatch the same
 workflow with `-F publish=true`. The workflow verifies the bundle and the
-manifest pair from that run before it publishes. The public tag identifies
-the release manifest commit.
+manifest pair from that run, then compares the draft asset digests with the
+qualified files before publishing. Published tags and assets are immutable.
+The public tag identifies the release manifest commit.
 
 Each release includes the qualified Linux x86-64 binaries, build receipts,
 Cargo lockfiles, six synthetic replica directories, and qualification evidence
