@@ -133,6 +133,7 @@ class InvariantEvidenceTests(unittest.TestCase):
                 qualification_sha="e" * 40,
                 source_tree="f" * 40,
                 report_sha256=CONTRACT.digest(report_path),
+                starter_graph_sha256="2" * 64,
                 run_id="101",
                 run_attempt="1",
             )
@@ -147,6 +148,7 @@ class InvariantEvidenceTests(unittest.TestCase):
                 "qualification_sha": args.qualification_sha,
                 "source_tree": args.source_tree,
                 "report_sha256": args.report_sha256,
+                "starter_graph_sha256": args.starter_graph_sha256,
                 "run_id": args.run_id,
                 "run_attempt": args.run_attempt,
             }
@@ -170,6 +172,11 @@ class InvariantEvidenceTests(unittest.TestCase):
                 ),
             ):
                 CONTRACT.verify_invariant_evidence(args)
+                receipt["starter_graph_sha256"] = "3" * 64
+                receipt_path.write_text(json.dumps(receipt))
+                with self.assertRaisesRegex(ValueError, "does not identify this release"):
+                    CONTRACT.verify_invariant_evidence(args)
+                receipt["starter_graph_sha256"] = args.starter_graph_sha256
                 receipt["run_attempt"] = "2"
                 receipt_path.write_text(json.dumps(receipt))
                 with self.assertRaisesRegex(ValueError, "does not identify this release"):

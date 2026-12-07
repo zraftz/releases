@@ -37,9 +37,10 @@ Merge the candidate manifest to the default branch and dispatch the same
 workflow with `-F publish=true`. Publishing requires 44 green invariant verdicts
 from the pinned qualification workflow. The receipt binds the verdicts to
 the candidate manifest and lockfile, composed source tree, verifier commit,
-and current workflow attempt. The workflow verifies the bundle and the
-manifest pair from that run, then compares the draft asset digests with the
-qualified files before publishing. Published tags and assets are immutable.
+Linux build dependency and feature graph, and current workflow attempt. The
+verifier's graph must match the candidate executable's. The workflow verifies
+the bundle and manifest pair from the same run. It then compares the draft
+asset digests with the qualified files before publishing. Published tags and assets are immutable.
 The public tag identifies the release manifest commit.
 
 Each release includes the qualified Linux x86-64 binaries, build receipts,

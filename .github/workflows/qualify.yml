@@ -10,6 +10,8 @@ on:
         type: string
         required: true
     outputs:
+      starter_graph_sha256:
+        value: ${{ jobs.rolling.outputs.starter_graph_sha256 }}
       package_id:
         value: ${{ jobs.rolling.outputs.package_id }}
       pair_sha256:
@@ -32,6 +34,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
+      starter_graph_sha256: ${{ steps.graph.outputs.sha256 }}
       package_id: ${{ steps.retention.outputs.artifact-id }}
       pair_sha256: ${{ steps.pair.outputs.pair_sha256 }}
       baseline_tag: ${{ steps.pair.outputs.baseline_tag }}
@@ -132,6 +135,18 @@ jobs:
             --source-root "$GITHUB_WORKSPACE/sources" --fetch-missing \
             --target-dir "$RUNNER_TEMP/rolling-target" \
             2>&1 | tee "$evidence/build.log"
+
+      - name: Fingerprint the candidate binary's locked Linux dependency graph
+        id: graph
+        run: |
+          evidence="$RUNNER_TEMP/rafter-qualification"
+          cd "$evidence/builds/candidate/sources/rafter-starter"
+          cargo tree --locked --offline --target x86_64-unknown-linux-gnu -p rafter-starter \
+            --edges normal,build --prefix depth --format '{p} [{f}]' --color never \
+            | sed -E 's@ \(/[^)]*\) \[@ [@' > "$evidence/candidate-starter-graph.txt"
+          test -s "$evidence/candidate-starter-graph.txt"
+          sha=$(sha256sum "$evidence/candidate-starter-graph.txt" | cut -d ' ' -f 1)
+          printf 'sha256=%s\n' "$sha" >> "$GITHUB_OUTPUT"
 
       - name: Verify the published executable and start its archived replicas
         id: baseline
@@ -238,6 +253,7 @@ jobs:
           path: |
             ${{ runner.temp }}/rafter-qualification/pair.txt
             ${{ runner.temp }}/rafter-qualification/build.log
+            ${{ runner.temp }}/rafter-qualification/candidate-starter-graph.txt
             ${{ runner.temp }}/rafter-qualification/manifests/*.json
             ${{ runner.temp }}/rafter-qualification/published-baseline.json
             ${{ runner.temp }}/rafter-qualification/published-baseline.log

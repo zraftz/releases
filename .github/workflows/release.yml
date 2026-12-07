@@ -45,9 +45,9 @@ jobs:
   invariants:
     name: Verify invariants on the exact release pins
     needs: invariant_inputs
-    uses: zraftz/rafter-qualification/.github/workflows/verify-release-pins.yml@6686e2efdd22ac2ba9466610b9d9aa31c22aaa99
+    uses: zraftz/rafter-qualification/.github/workflows/verify-release-pins.yml@03d45d9faa66f3c3e73458da9ae15180d01d075d
     with:
-      qualification_sha: '6686e2efdd22ac2ba9466610b9d9aa31c22aaa99'
+      qualification_sha: '03d45d9faa66f3c3e73458da9ae15180d01d075d'
       release_repo: ${{ github.repository }}
       release_sha: ${{ github.sha }}
       release_tag: ${{ inputs.candidate_tag }}
@@ -71,9 +71,11 @@ jobs:
       CONTRACT_SHA: ${{ needs.qualification.outputs.contract_sha }}
       PACKAGE_ID: ${{ needs.qualification.outputs.package_id }}
       PAIR_SHA256: ${{ needs.qualification.outputs.pair_sha256 }}
+      STARTER_GRAPH_SHA256: ${{ needs.qualification.outputs.starter_graph_sha256 }}
+      VERIFIED_STARTER_GRAPH_SHA256: ${{ needs.invariants.outputs.starter_graph_sha256 }}
       VERIFIED_RELEASE_SHA: ${{ needs.invariants.outputs.release_sha }}
       VERIFIED_QUALIFICATION_SHA: ${{ needs.invariants.outputs.qualification_sha }}
-      EXPECTED_QUALIFICATION_SHA: '6686e2efdd22ac2ba9466610b9d9aa31c22aaa99'
+      EXPECTED_QUALIFICATION_SHA: '03d45d9faa66f3c3e73458da9ae15180d01d075d'
       VERIFIED_MANIFEST_SHA256: ${{ needs.invariants.outputs.release_manifest_sha256 }}
       VERIFIED_LOCK_SHA256: ${{ needs.invariants.outputs.composed_lock_sha256 }}
       EXPECTED_MANIFEST_SHA256: ${{ needs.invariant_inputs.outputs.release_manifest_sha256 }}
@@ -104,6 +106,11 @@ jobs:
             echo "::error::The invariant verdict does not match the reviewed release inputs."
             exit 1
           fi
+          if [[ ! "$STARTER_GRAPH_SHA256" =~ ^[0-9a-f]{64}$ \
+              || "$STARTER_GRAPH_SHA256" != "$VERIFIED_STARTER_GRAPH_SHA256" ]]; then
+            echo "::error::The verifier used a different Linux build dependency graph than the candidate executable."
+            exit 1
+          fi
           if [[ "$PUBLISH" == true && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
             echo "::error::Publication requires a dispatch from the default branch."
             exit 1
@@ -128,6 +135,7 @@ jobs:
             --evidence "$RUNNER_TEMP/rafter-release-invariants" \
             --release-repo "$GITHUB_REPOSITORY" --release-sha "$GITHUB_SHA" \
             --qualification-sha "$VERIFIED_QUALIFICATION_SHA" --source-tree "$INVARIANT_TREE" \
+            --starter-graph-sha256 "$STARTER_GRAPH_SHA256" \
             --report-sha256 "$INVARIANT_REPORT_SHA256" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
 
       - name: Download the qualified assets

@@ -109,6 +109,7 @@ def verify_invariant_evidence(args):
         "qualification_sha": args.qualification_sha,
         "source_tree": args.source_tree,
         "report_sha256": args.report_sha256,
+        "starter_graph_sha256": args.starter_graph_sha256,
         "run_id": args.run_id,
         "run_attempt": args.run_attempt,
     }:
@@ -301,7 +302,7 @@ def main():
     verify_parser.add_argument("--candidate-tag", required=True)
     verify_parser.add_argument("--evidence", type=Path, required=True)
     for field in ("release-repo", "release-sha", "qualification-sha", "source-tree",
-                  "report-sha256", "run-id", "run-attempt"):
+                  "starter-graph-sha256", "report-sha256", "run-id", "run-attempt"):
         verify_parser.add_argument(f"--{field}", required=True)
     verify_parser.set_defaults(run=verify_invariant_evidence)
     package_parser = commands.add_parser("package", help="retain the qualified binaries and fixtures")
