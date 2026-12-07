@@ -149,6 +149,11 @@ jobs:
           check_tag
 
           marker="<!-- zraftz-qualified-release:$RELEASE_TAG:$CONTRACT_SHA:$PAIR_SHA256 -->"
+          notes="$RUNNER_TEMP/rafter-release-notes.md"
+          printf 'Rafter stack %s passed rolling upgrade and rollback against %s.\n\n' \
+            "$RELEASE_TAG" "$BASELINE_TAG" > "$notes"
+          printf '[Qualification run](%s/%s/actions/runs/%s)\n\n%s\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$marker" >> "$notes"
           draft="$RUNNER_TEMP/rafter-release-draft.json"
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
               --json isDraft,body,targetCommitish > "$draft" 2>/dev/null; then
@@ -157,24 +162,34 @@ jobs:
               echo "::error::Refusing to alter an existing release outside this qualified draft."
               exit 1
             fi
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
           else
             flags=()
             precedence="${RELEASE_TAG%%+*}"
             if [[ "$precedence" == *-* ]]; then
               flags+=(--prerelease)
             fi
-            notes="$RUNNER_TEMP/rafter-release-notes.md"
-            printf 'Rafter stack %s passed rolling upgrade and rollback against %s.\n\n' \
-              "$RELEASE_TAG" "$BASELINE_TAG" > "$notes"
-            printf '[Qualification run](%s/%s/actions/runs/%s)\n\n%s\n' \
-              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$marker" >> "$notes"
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft \
               --target "$CONTRACT_SHA" --title "Rafter $RELEASE_TAG" --notes-file "$notes" "${flags[@]}"
           fi
 
           gh release upload "$RELEASE_TAG" "$bundle" "$proof" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          release_id=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json databaseId --jq .databaseId)
+          release_api="repos/$GITHUB_REPOSITORY/releases/$release_id"
+          remote_digests=$(gh api "$release_api" --jq \
+            '.assets[] | select(.state == "uploaded") | "\(.digest)  \(.name)"')
+          if ! diff -u <(sha256sum "$bundle" "$proof" SHA256SUMS | sed 's/^/sha256:/' | sort) \
+              <(printf '%s\n' "$remote_digests" | sort); then
+            echo "::error::GitHub's draft assets do not match the verified files."
+            exit 1
+          fi
           check_tag
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          if [[ "$(gh api "$release_api" --jq '.immutable and (.draft | not)')" != true ]]; then
+            echo "::error::GitHub did not report an immutable published release."
+            exit 1
+          fi
           if [[ "$(tag_target)" != "$CONTRACT_SHA" ]]; then
             echo "::error::The published tag did not resolve to the qualified release-manifest commit."
             exit 1

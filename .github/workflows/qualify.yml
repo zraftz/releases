@@ -71,15 +71,32 @@ jobs:
         env:
           BASELINE_TAG: ${{ steps.pair.outputs.baseline_tag }}
         run: |
+          bundle=rafter-supported-pair-linux-x86_64.tar.gz
           case "$BASELINE_TAG" in
             v0.0.2-alpha.1|v0.0.2-alpha.2)
-              # The first supported pair was published together before this repository existed.
+              # The first supported pair was published together before immutable releases were enabled.
               repo=zraftz/rafter
               tag=v0.0.2-alpha.2
+              trusted_digest=sha256:652e11762823ac74502229815634c9933fa7f68e390fe8968412ada42e3cc728
               ;;
             *)
               repo=zraftz/releases
               tag="$BASELINE_TAG"
+              if ! trusted_digest=$(
+                curl --fail --silent --show-error --retry 3 \
+                  --header 'Accept: application/vnd.github+json' \
+                  --header 'X-GitHub-Api-Version: 2022-11-28' \
+                  "https://api.github.com/repos/$repo/releases/tags/$tag" \
+                  | jq -er --arg tag "$tag" --arg bundle "$bundle" '
+                    select(.tag_name == $tag and .draft == false and .immutable == true)
+                    | [.assets[] | select(.name == $bundle and .state == "uploaded") | .digest]
+                    | select(length == 1)
+                    | .[0] | strings | select(test("^sha256:[0-9a-f]{64}$"))
+                  '
+              ); then
+                echo "::error::No verified bundle digest on immutable baseline release $repo@$tag."
+                exit 1
+              fi
               ;;
           esac
           download="$RUNNER_TEMP/rafter-qualification/download"
@@ -87,9 +104,12 @@ jobs:
           asset_url="https://github.com/$repo/releases/download/$tag"
           curl --fail --silent --show-error --location --retry 3 \
             --output "$download/SHA256SUMS" "$asset_url/SHA256SUMS"
-          bundle=rafter-supported-pair-linux-x86_64.tar.gz
           curl --fail --silent --show-error --location --retry 3 \
             --output "$download/$bundle" "$asset_url/$bundle"
+          (
+            cd "$download"
+            printf '%s  %s\n' "${trusted_digest#sha256:}" "$bundle" | sha256sum --check --strict
+          )
           printf 'repo=%s\ntag=%s\n' "$repo" "$tag" >> "$GITHUB_OUTPUT"
 
       - name: Check out the pinned starter harness
