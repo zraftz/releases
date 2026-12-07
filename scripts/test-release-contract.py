@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -104,6 +105,90 @@ class ManifestTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "different component stacks"),
             ):
                 CONTRACT.prepare(args)
+
+
+class InvariantEvidenceTests(unittest.TestCase):
+    def test_exact_verdict_and_source_binding(self):
+        candidate = manifest("a", "d")
+        manifest_bytes = json.dumps(candidate).encode()
+        lock_bytes = b"reviewed lock"
+        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+        lock_sha = hashlib.sha256(lock_bytes).hexdigest()
+        report = {
+            "profile": "release",
+            "source_ref": "e" * 40,
+            "summary": {"total": 44, "green": 44, "red": 0},
+            "invariants": [{} for _ in range(44)],
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            evidence = Path(temp)
+            (evidence / "report").mkdir()
+            report_path = evidence / "report" / "release.json"
+            report_path.write_text(json.dumps(report))
+            args = argparse.Namespace(
+                evidence=evidence,
+                candidate_tag="v0.0.2-alpha.4",
+                release_repo="zraftz/releases",
+                release_sha="b" * 40,
+                qualification_sha="e" * 40,
+                source_tree="f" * 40,
+                report_sha256=CONTRACT.digest(report_path),
+                run_id="101",
+                run_attempt="1",
+            )
+            receipt = {
+                "schema": 1,
+                "profile": "release",
+                "release_repo": args.release_repo,
+                "release_tag": args.candidate_tag,
+                "release_sha": args.release_sha,
+                "release_manifest_sha256": manifest_sha,
+                "composed_lock_sha256": lock_sha,
+                "qualification_sha": args.qualification_sha,
+                "source_tree": args.source_tree,
+                "report_sha256": args.report_sha256,
+                "run_id": args.run_id,
+                "run_attempt": args.run_attempt,
+            }
+            source = {
+                "qualification": {"commit": args.qualification_sha},
+                "release_manifest": {"sha256": manifest_sha, "manifest": candidate},
+                "cargo_lock_sha256": lock_sha,
+                "components": {
+                    name: {"commit": commit} for name, commit in candidate["revisions"].items()
+                },
+            }
+            receipt_path = evidence / "invariant-gate-receipt.json"
+            receipt_path.write_text(json.dumps(receipt))
+            source_path = evidence / "invariant-source.json"
+            source_path.write_text(json.dumps(source))
+            with (
+                patch.object(CONTRACT, "checked_manifest", return_value=candidate),
+                patch.object(
+                    CONTRACT, "checked_release_file",
+                    side_effect=lambda path: lock_bytes if path.name == "Cargo.lock" else manifest_bytes,
+                ),
+            ):
+                CONTRACT.verify_invariant_evidence(args)
+                receipt["run_attempt"] = "2"
+                receipt_path.write_text(json.dumps(receipt))
+                with self.assertRaisesRegex(ValueError, "does not identify this release"):
+                    CONTRACT.verify_invariant_evidence(args)
+                receipt["run_attempt"] = args.run_attempt
+                receipt_path.write_text(json.dumps(receipt))
+                source["components"]["rafter-app"]["commit"] = "8" * 40
+                source_path.write_text(json.dumps(source))
+                with self.assertRaisesRegex(ValueError, "reviewed rafter-app pin"):
+                    CONTRACT.verify_invariant_evidence(args)
+                source["components"]["rafter-app"]["commit"] = candidate["revisions"]["rafter-app"]
+                source_path.write_text(json.dumps(source))
+                report["summary"] = {"total": 44, "green": 43, "red": 1}
+                report_path.write_text(json.dumps(report))
+                args.report_sha256 = CONTRACT.digest(report_path)
+                receipt["report_sha256"] = args.report_sha256
+                receipt_path.write_text(json.dumps(receipt))
+                with self.assertRaisesRegex(ValueError, "44 verified green verdicts"):
+                    CONTRACT.verify_invariant_evidence(args)
 
 
 class RetentionTests(unittest.TestCase):
