@@ -1,0 +1,181 @@
+name: Qualify and publish a Rafter stack release
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline_tag:
+        description: Published baseline stack version, such as v0.0.2-alpha.2
+        type: string
+        required: true
+      candidate_tag:
+        description: Candidate stack version with a tracked release manifest
+        type: string
+        required: true
+      publish:
+        description: Publish the candidate after qualification and asset verification
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stack-release-${{ inputs.candidate_tag }}
+  cancel-in-progress: false
+
+jobs:
+  qualification:
+    uses: ./.github/workflows/qualify.yml
+    with:
+      baseline_tag: ${{ inputs.baseline_tag }}
+      candidate_tag: ${{ inputs.candidate_tag }}
+
+  verify:
+    name: Verify the attached release assets
+    needs: qualification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BASELINE_TAG: ${{ needs.qualification.outputs.baseline_tag }}
+      RELEASE_TAG: ${{ needs.qualification.outputs.release_tag }}
+      CONTRACT_SHA: ${{ needs.qualification.outputs.contract_sha }}
+      PACKAGE_ID: ${{ needs.qualification.outputs.package_id }}
+      PAIR_SHA256: ${{ needs.qualification.outputs.pair_sha256 }}
+    steps:
+      - name: Require evidence for the requested release pair
+        env:
+          EXPECTED_BASELINE: ${{ inputs.baseline_tag }}
+          EXPECTED_RELEASE: ${{ inputs.candidate_tag }}
+          PUBLISH: ${{ inputs.publish }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ "$BASELINE_TAG" != "$EXPECTED_BASELINE" || "$RELEASE_TAG" != "$EXPECTED_RELEASE" \
+              || "$CONTRACT_SHA" != "$GITHUB_SHA" || ! "$PACKAGE_ID" =~ ^[0-9]+$ \
+              || ! "$PAIR_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Missing or mismatched qualification evidence."
+            exit 1
+          fi
+          if [[ "$PUBLISH" == true && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Publication requires a dispatch from the default branch."
+            exit 1
+          fi
+
+      - name: Check out the qualified release manifests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download the qualified assets
+        uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          artifact-ids: ${{ needs.qualification.outputs.package_id }}
+          path: ${{ runner.temp }}/rafter-release-assets
+          merge-multiple: true
+
+      - name: Verify checksums and qualified manifests
+        env:
+          ASSETS: ${{ runner.temp }}/rafter-release-assets
+        run: |
+          bundle=rafter-supported-pair-linux-x86_64.tar.gz
+          proof=startup-compatibility.json
+          (cd "$ASSETS" && cmp <(sha256sum "$bundle" "$proof") SHA256SUMS)
+          python3 - "$ASSETS/$bundle" <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import sys
+          import tarfile
+
+          tags = (os.environ["BASELINE_TAG"], os.environ["RELEASE_TAG"])
+          reviewed = [json.loads(Path(f"releases/{tag}.json").read_text()) for tag in tags]
+          with tarfile.open(sys.argv[1], "r:gz") as archive:
+              qualified = [
+                  json.load(archive.extractfile(f"{side}/manifest.json"))
+                  for side in ("baseline", "candidate")
+              ]
+          pair = [{"tag": tag, "manifest": manifest} for tag, manifest in zip(tags, reviewed)]
+          canonical_pair = json.dumps(pair, sort_keys=True, separators=(",", ":"))
+          digest = hashlib.sha256(canonical_pair.encode()).hexdigest()
+          if qualified != reviewed or digest != os.environ["PAIR_SHA256"]:
+              raise SystemExit("The qualification bundle differs from the reviewed release pair.")
+          PY
+
+  publish:
+    name: Publish the verified release
+    needs: [qualification, verify]
+    if: ${{ inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.qualification.outputs.release_tag }}
+      BASELINE_TAG: ${{ needs.qualification.outputs.baseline_tag }}
+      CONTRACT_SHA: ${{ needs.qualification.outputs.contract_sha }}
+      PAIR_SHA256: ${{ needs.qualification.outputs.pair_sha256 }}
+    steps:
+      - name: Download the verified assets
+        uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          artifact-ids: ${{ needs.qualification.outputs.package_id }}
+          path: ${{ runner.temp }}/rafter-release-assets
+          merge-multiple: true
+
+      - name: Attach assets to the draft and publish
+        working-directory: ${{ runner.temp }}/rafter-release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bundle=rafter-supported-pair-linux-x86_64.tar.gz
+          proof=startup-compatibility.json
+          cmp <(sha256sum "$bundle" "$proof") SHA256SUMS
+          ref="refs/tags/$RELEASE_TAG"
+          tag_target() {
+            local rows
+            rows=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}") || return
+            awk -v ref="$ref" '$2 == ref { direct=$1 } $2 == ref "^{}" { peeled=$1 }
+              END { print (peeled ? peeled : direct) }' <<< "$rows"
+          }
+          check_tag() {
+            local target
+            target=$(tag_target)
+            if [[ -n "$target" && "$target" != "$CONTRACT_SHA" ]]; then
+              echo "::error::Existing tag $RELEASE_TAG points to a different release-manifest commit."
+              exit 1
+            fi
+          }
+          check_tag
+
+          marker="<!-- zraftz-qualified-release:$RELEASE_TAG:$CONTRACT_SHA:$PAIR_SHA256 -->"
+          draft="$RUNNER_TEMP/rafter-release-draft.json"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --json isDraft,body,targetCommitish > "$draft" 2>/dev/null; then
+            if ! jq -e --arg marker "$marker" --arg sha "$CONTRACT_SHA" \
+                '.isDraft and .targetCommitish == $sha and (.body | contains($marker))' "$draft" >/dev/null; then
+              echo "::error::Refusing to alter an existing release outside this qualified draft."
+              exit 1
+            fi
+          else
+            flags=()
+            precedence="${RELEASE_TAG%%+*}"
+            if [[ "$precedence" == *-* ]]; then
+              flags+=(--prerelease)
+            fi
+            notes="$RUNNER_TEMP/rafter-release-notes.md"
+            printf 'Rafter stack %s passed rolling upgrade and rollback against %s.\n\n' \
+              "$RELEASE_TAG" "$BASELINE_TAG" > "$notes"
+            printf '[Qualification run](%s/%s/actions/runs/%s)\n\n%s\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$marker" >> "$notes"
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft \
+              --target "$CONTRACT_SHA" --title "Rafter $RELEASE_TAG" --notes-file "$notes" "${flags[@]}"
+          fi
+
+          gh release upload "$RELEASE_TAG" "$bundle" "$proof" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          check_tag
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          if [[ "$(tag_target)" != "$CONTRACT_SHA" ]]; then
+            echo "::error::The published tag did not resolve to the qualified release-manifest commit."
+            exit 1
+          fi

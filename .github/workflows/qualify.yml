@@ -1,0 +1,234 @@
+name: Qualify Rafter release pair
+
+on:
+  workflow_call:
+    inputs:
+      baseline_tag:
+        type: string
+        required: true
+      candidate_tag:
+        type: string
+        required: true
+    outputs:
+      package_id:
+        value: ${{ jobs.rolling.outputs.package_id }}
+      pair_sha256:
+        value: ${{ jobs.rolling.outputs.pair_sha256 }}
+      baseline_tag:
+        value: ${{ jobs.rolling.outputs.baseline_tag }}
+      contract_sha:
+        value: ${{ jobs.rolling.outputs.contract_sha }}
+      release_tag:
+        value: ${{ jobs.rolling.outputs.release_tag }}
+      candidate_sha:
+        value: ${{ jobs.rolling.outputs.candidate_sha }}
+
+permissions:
+  contents: read
+
+jobs:
+  rolling:
+    name: Three-node rolling qualification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      package_id: ${{ steps.retention.outputs.artifact-id }}
+      pair_sha256: ${{ steps.pair.outputs.pair_sha256 }}
+      baseline_tag: ${{ steps.pair.outputs.baseline_tag }}
+      contract_sha: ${{ github.sha }}
+      release_tag: ${{ steps.pair.outputs.release_tag }}
+      candidate_sha: ${{ steps.pair.outputs.candidate }}
+    env:
+      RUSTUP_TOOLCHAIN: 1.88.0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the release contract
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the release contract
+        run: |
+          python3 scripts/test-release-contract.py
+          python3 scripts/test-use-published-baseline.py
+
+      - name: Record the pinned stack pair
+        id: pair
+        env:
+          BASELINE_TAG: ${{ inputs.baseline_tag }}
+          CANDIDATE_TAG: ${{ inputs.candidate_tag }}
+        run: |
+          evidence="$RUNNER_TEMP/rafter-qualification"
+          mkdir -p "$evidence"
+          python3 scripts/release-contract.py prepare \
+            --baseline-tag "$BASELINE_TAG" --candidate-tag "$CANDIDATE_TAG" \
+            --evidence "$evidence" | tee "$evidence/pair.txt" >> "$GITHUB_OUTPUT"
+
+      - name: Download the published baseline bundle
+        id: download
+        env:
+          BASELINE_TAG: ${{ steps.pair.outputs.baseline_tag }}
+        run: |
+          case "$BASELINE_TAG" in
+            v0.0.2-alpha.1|v0.0.2-alpha.2)
+              # The first supported pair was published together before this repository existed.
+              repo=zraftz/rafter
+              tag=v0.0.2-alpha.2
+              ;;
+            *)
+              repo=zraftz/releases
+              tag="$BASELINE_TAG"
+              ;;
+          esac
+          download="$RUNNER_TEMP/rafter-qualification/download"
+          mkdir "$download"
+          asset_url="https://github.com/$repo/releases/download/$tag"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$download/SHA256SUMS" "$asset_url/SHA256SUMS"
+          bundle=rafter-supported-pair-linux-x86_64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$download/$bundle" "$asset_url/$bundle"
+          printf 'repo=%s\ntag=%s\n' "$repo" "$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the pinned starter harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: zraftz/rafter-starter
+          ref: ${{ steps.pair.outputs.starter_sha }}
+          path: starter
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: Build the locked stacks
+        id: build
+        run: |
+          evidence="$RUNNER_TEMP/rafter-qualification"
+          python3 starter/scripts/build-rolling.py "$evidence/builds" \
+            --baseline-manifest "$evidence/manifests/baseline.json" \
+            --candidate-manifest "$evidence/manifests/candidate.json" \
+            --source-root "$GITHUB_WORKSPACE/sources" --fetch-missing \
+            --target-dir "$RUNNER_TEMP/rolling-target" \
+            2>&1 | tee "$evidence/build.log"
+
+      - name: Verify the published executable and start its archived replicas
+        id: baseline
+        env:
+          BASELINE_REPO: ${{ steps.download.outputs.repo }}
+          BASELINE_RELEASE: ${{ steps.download.outputs.tag }}
+        run: |
+          evidence="$RUNNER_TEMP/rafter-qualification"
+          python3 scripts/use-published-baseline.py \
+            --manifest "$evidence/manifests/baseline.json" \
+            --bundle "$evidence/download/rafter-supported-pair-linux-x86_64.tar.gz" \
+            --checksums "$evidence/download/SHA256SUMS" \
+            --build-root "$evidence/builds/baseline" \
+            --evidence "$evidence/published-baseline.json" \
+            --source-repo "$BASELINE_REPO" --source-tag "$BASELINE_RELEASE" \
+            --tls-script "$GITHUB_WORKSPACE/starter/scripts/init-tls.sh" --probe-base-port 27460 \
+            2>&1 | tee "$evidence/published-baseline.log"
+
+      - name: Roll forward and back with clean stops
+        id: clean
+        run: |
+          evidence="$RUNNER_TEMP/rafter-qualification"
+          python3 -u starter/scripts/rolling.py --build-dir "$evidence/builds" \
+            --run-dir "$evidence/clean" --base-port 27400
+
+      - name: Roll forward and back with SIGKILL
+        id: crash
+        if: ${{ !cancelled() && steps.baseline.outcome == 'success' }}
+        run: |
+          evidence="$RUNNER_TEMP/rafter-qualification"
+          python3 -u starter/scripts/rolling.py --build-dir "$evidence/builds" \
+            --run-dir "$evidence/crash" --base-port 27420 --crash
+
+      - name: Drain, hand off leadership, and verify pre-repair startup refusal
+        id: planned
+        if: ${{ !cancelled() && steps.baseline.outcome == 'success' }}
+        run: |
+          evidence="$RUNNER_TEMP/rafter-qualification"
+          python3 -u starter/scripts/rolling.py --build-dir "$evidence/builds" \
+            --run-dir "$evidence/planned" --base-port 27440 --planned \
+            --fixtures-dir "$evidence/fixtures"
+
+      - name: Package the qualified binaries and replica fixtures
+        run: python3 scripts/release-contract.py package --evidence "$RUNNER_TEMP/rafter-qualification"
+
+      - name: Retain the supported release pair
+        id: retention
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rafter-supported-pair-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rafter-qualification/release-assets
+          if-no-files-found: error
+
+      - name: Summarize staged qualification
+        if: ${{ always() }}
+        env:
+          BASELINE_TAG: ${{ steps.pair.outputs.baseline_tag }}
+          RELEASE_TAG: ${{ steps.pair.outputs.release_tag }}
+          PAIR_SHA256: ${{ steps.pair.outputs.pair_sha256 }}
+          BASELINE_REPO: ${{ steps.download.outputs.repo }}
+          BASELINE_RELEASE: ${{ steps.download.outputs.tag }}
+          CLEAN_OUTCOME: ${{ steps.clean.outcome }}
+          CRASH_OUTCOME: ${{ steps.crash.outcome }}
+          PLANNED_OUTCOME: ${{ steps.planned.outcome }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "rafter-qualification"
+          print("## Three-node rolling qualification\n")
+          print(f"Baseline `{os.environ['BASELINE_TAG'] or 'unresolved'}`")
+          print(f"Candidate `{os.environ['RELEASE_TAG'] or 'unresolved'}`")
+          if os.environ["BASELINE_REPO"]:
+              repo = os.environ["BASELINE_REPO"]
+              tag = os.environ["BASELINE_RELEASE"]
+              print(f"Published baseline bundle [{repo}@{tag}](https://github.com/{repo}/releases/tag/{tag})")
+          print(f"Pair SHA-256 `{os.environ['PAIR_SHA256'] or 'unresolved'}`\n")
+          print("| Mode | Result | Reads | Writes | Unknown writes | Max read gap | Max write gap | Captures |")
+          print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+          for mode in ("clean", "crash", "planned"):
+              run = root / mode
+              report = run / "traffic-summary.json"
+              result = os.environ[f"{mode.upper()}_OUTCOME"] or "skipped"
+              captures = len(list(run.glob("diagnostics-*.json")))
+              if not report.is_file():
+                  print(f"| {mode} | {result} | — | — | — | — | — | {captures} |")
+                  continue
+              stats = json.loads(report.read_text())
+              print(
+                  f"| {mode} | {result} | {stats['reads']} | {stats['writes']} | "
+                  f"{stats['unknown_writes']} | {stats['max_read_gap_s']:.2f}s | "
+                  f"{stats['max_write_gap_s']:.2f}s | {captures} |"
+              )
+          PY
+
+      - name: Upload qualification evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rafter-qualification-${{ github.run_attempt }}
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/rafter-qualification/pair.txt
+            ${{ runner.temp }}/rafter-qualification/build.log
+            ${{ runner.temp }}/rafter-qualification/manifests/*.json
+            ${{ runner.temp }}/rafter-qualification/published-baseline.json
+            ${{ runner.temp }}/rafter-qualification/published-baseline.log
+            ${{ runner.temp }}/rafter-qualification/published-baseline-logs/*.log
+            ${{ runner.temp }}/rafter-qualification/builds/*/receipt.json
+            ${{ runner.temp }}/rafter-qualification/builds/*/sources/rafter-starter/Cargo.lock
+            ${{ runner.temp }}/rafter-qualification/*/rolling.log
+            ${{ runner.temp }}/rafter-qualification/*/node-*.log
+            ${{ runner.temp }}/rafter-qualification/*/tls.log
+            ${{ runner.temp }}/rafter-qualification/*/history.jsonl
+            ${{ runner.temp }}/rafter-qualification/*/traffic-summary.json
+            ${{ runner.temp }}/rafter-qualification/*/diagnostics-*.json
+            ${{ runner.temp }}/rafter-qualification/planned/startup-compatibility.json

@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "wire_format": 1,
+  "storage_format": 1,
+  "revisions": {
+    "rafter": "53f472c5f152312e985f18f80768488e2b6f4756",
+    "rafter-app": "e6bb1f0ccc52dcaf1dd04ae00c096ccd59f8b42e",
+    "rafter-runtime": "ac8c67a4c4f75590f2bc8aafe09e4dc48d20083d",
+    "rafter-starter": "223679c7549fff670773bae5c35ae89eefcac5fc",
+    "rafter-transport": "79c974f89c0025b9a0b409ecfdf84ed203f2f091"
+  }
+}
