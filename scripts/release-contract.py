@@ -62,13 +62,76 @@ def tag_precedence(tag):
     return (int(major), int(minor), int(patch), prerelease is None, tuple(labels))
 
 
-def checked_manifest(tag):
-    path = Path("releases") / f"{tag}.json"
+def checked_release_file(path):
     if path.resolve() != Path.cwd() / path or not path.is_file():
         raise ValueError(f"{path} must be a regular file in the release checkout")
-    if subprocess.check_output(["git", "show", f"HEAD:{path.as_posix()}"]) != path.read_bytes():
-        raise ValueError(f"{path} differs from the checked-out release manifest")
+    raw = path.read_bytes()
+    if subprocess.check_output(["git", "show", f"HEAD:{path.as_posix()}"]) != raw:
+        raise ValueError(f"{path} differs from the checked-out release input")
+    return raw
+
+
+def checked_manifest(tag):
+    path = Path("releases") / f"{tag}.json"
+    checked_release_file(path)
     return read_manifest(path)
+
+
+def invariant_inputs(args):
+    tag_precedence(args.candidate_tag)
+    manifest = Path("releases") / f"{args.candidate_tag}.json"
+    lock = Path("release-locks") / args.candidate_tag / "Cargo.lock"
+    for name, path in (("release_manifest_sha256", manifest), ("composed_lock_sha256", lock)):
+        print(f"{name}={hashlib.sha256(checked_release_file(path)).hexdigest()}")
+
+
+def verify_invariant_evidence(args):
+    tag_precedence(args.candidate_tag)
+    manifest_path = Path("releases") / f"{args.candidate_tag}.json"
+    manifest = checked_manifest(args.candidate_tag)
+    lock_path = Path("release-locks") / args.candidate_tag / "Cargo.lock"
+    manifest_sha256 = hashlib.sha256(checked_release_file(manifest_path)).hexdigest()
+    lock_sha256 = hashlib.sha256(checked_release_file(lock_path)).hexdigest()
+    report_path = args.evidence / "report" / "release.json"
+    report = json.loads(report_path.read_bytes())
+    receipt = json.loads((args.evidence / "invariant-gate-receipt.json").read_bytes())
+    source = json.loads((args.evidence / "invariant-source.json").read_bytes())
+    if not isinstance(report, dict) or not isinstance(source, dict):
+        raise ValueError("invalid invariant evidence document")
+    if receipt != {
+        "schema": 1,
+        "profile": "release",
+        "release_repo": args.release_repo,
+        "release_tag": args.candidate_tag,
+        "release_sha": args.release_sha,
+        "release_manifest_sha256": manifest_sha256,
+        "composed_lock_sha256": lock_sha256,
+        "qualification_sha": args.qualification_sha,
+        "source_tree": args.source_tree,
+        "report_sha256": args.report_sha256,
+        "starter_graph_sha256": args.starter_graph_sha256,
+        "run_id": args.run_id,
+        "run_attempt": args.run_attempt,
+    }:
+        raise ValueError("invariant receipt does not identify this release, verifier and run")
+    if (
+        source.get("qualification", {}).get("commit") != args.qualification_sha
+        or source.get("release_manifest") != {"sha256": manifest_sha256, "manifest": manifest}
+        or source.get("cargo_lock_sha256") != lock_sha256
+    ):
+        raise ValueError("invariant source receipt does not identify the reviewed stack and lockfile")
+    for name, sha in manifest["revisions"].items():
+        if source.get("components", {}).get(name, {}).get("commit") != sha:
+            raise ValueError(f"invariant evidence did not verify the reviewed {name} pin")
+    if (
+        digest(report_path) != args.report_sha256
+        or report.get("profile") != "release"
+        or report.get("source_ref") != args.qualification_sha
+        or not isinstance(report.get("invariants"), list)
+        or len(report["invariants"]) != 44
+        or report.get("summary") != {"total": 44, "green": 44, "red": 0}
+    ):
+        raise ValueError("the release invariant report does not contain 44 verified green verdicts")
 
 
 def prepare(args):
@@ -228,6 +291,20 @@ def main():
     prepare_parser.add_argument("--candidate-tag", required=True)
     prepare_parser.add_argument("--evidence", type=Path, required=True)
     prepare_parser.set_defaults(run=prepare)
+    invariants_parser = commands.add_parser(
+        "invariant-inputs", help="bind the candidate manifest and reviewed invariant lock to Git HEAD"
+    )
+    invariants_parser.add_argument("--candidate-tag", required=True)
+    invariants_parser.set_defaults(run=invariant_inputs)
+    verify_parser = commands.add_parser(
+        "verify-invariants", help="verify the invariant report and its exact release binding"
+    )
+    verify_parser.add_argument("--candidate-tag", required=True)
+    verify_parser.add_argument("--evidence", type=Path, required=True)
+    for field in ("release-repo", "release-sha", "qualification-sha", "source-tree",
+                  "starter-graph-sha256", "report-sha256", "run-id", "run-attempt"):
+        verify_parser.add_argument(f"--{field}", required=True)
+    verify_parser.set_defaults(run=verify_invariant_evidence)
     package_parser = commands.add_parser("package", help="retain the qualified binaries and fixtures")
     package_parser.add_argument("--evidence", type=Path, required=True)
     package_parser.set_defaults(run=package)
